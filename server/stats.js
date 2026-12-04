@@ -350,6 +350,7 @@ export function statsEngine({ call, publishStatus, freshToken, db, GRAPH, TIKTOK
       FROM jobs j JOIN accounts a ON a.user_id = j.user_id AND a.id = j.account_id
       WHERE j.platform = 'tiktok' AND j.status = 'published' AND (j.remote_id IS NULL OR j.remote_id = '') AND j.container_id IS NOT NULL
         AND j.updated_at > ? AND COALESCE(j.remote_checked_at, 0) < ? ${userId ? 'AND j.user_id = ?' : ''}
+        AND NOT EXISTS (SELECT 1 FROM users bu WHERE bu.id = j.user_id AND bu.disabled_at IS NOT NULL)
       ORDER BY COALESCE(j.remote_checked_at, 0) LIMIT 5`).bind(t - DRAFT_LOOK_FOR_MS, t - DRAFT_LOOK_EVERY_MS, ...(userId ? [userId] : [])).all()).results;
     const stmts = [];
     for (const j of jobs) {
@@ -385,7 +386,7 @@ export function statsEngine({ call, publishStatus, freshToken, db, GRAPH, TIKTOK
     const rows = (await D.prepare(`SELECT s.user_id, s.platform, s.remote_id, s.account_id, s.posted_at, s.next_check,
         a.platform AS acc_platform, a.access_token, a.refresh_token, a.expires_at
       FROM stats s LEFT JOIN accounts a ON a.user_id = s.user_id AND a.id = s.account_id
-      WHERE ${force ? 's.user_id = ? AND a.id IS NOT NULL AND COALESCE(s.checked_at, 0) < ?' : 's.next_check IS NOT NULL AND s.next_check <= ?'}
+      WHERE ${force ? 's.user_id = ? AND a.id IS NOT NULL AND COALESCE(s.checked_at, 0) < ?' : 's.next_check IS NOT NULL AND s.next_check <= ? AND NOT EXISTS (SELECT 1 FROM users bu WHERE bu.id = s.user_id AND bu.disabled_at IS NOT NULL)'}
       ORDER BY ${force ? 's.error IS NOT NULL, COALESCE(s.posted_at, 0) DESC' : 's.next_check'} LIMIT ${MAX_ROWS}`).bind(...(force ? [userId, t - MANUAL_EVERY_MS] : [t])).all()).results;
     const groups = new Map();
     for (const r of rows) {

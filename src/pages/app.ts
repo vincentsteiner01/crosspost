@@ -5,13 +5,15 @@ import { PLATFORMS, badge, platform, type PlatformId } from '../lib/platforms';
 import * as store from '../lib/store';
 import type { Account, Delivery, Post, Workflow } from '../lib/store';
 import { OAUTH_PLATFORMS, integrations, isConfigured, saveIntegrations, type Integrations, type OAuthPlatform } from '../lib/config';
-import { redirectUri, startOAuth } from '../lib/oauth';
+import { redirectUri, startGoogleLogin, startOAuth } from '../lib/oauth';
+import { isOwner, legacyKey, onSignedOut, session } from '../lib/session';
 import { canHandOver, handOverToYouTube, publishReal, rememberFile } from '../lib/publisher';
 import { defaultYouTubeOptions, type InstagramOptions, type TikTokOptions, type YouTubeOptions } from '../lib/store';
 import { url } from '../lib/paths';
 import { forgetAllVideos, forgetVideo, keepVideo, keptVideo, keptVideosUsage } from '../lib/videos';
-import { createShortcutKey, deleteInboxItem, hasServerSession, inboxEndpoint, inboxItems, itemAction, linkWithCode, listInstagramVideos, planServerPost, refreshInbox, runServerWorkflow, runsOnServer, scheduleSync, serverHeartbeat, serverWorkflowState, syncNow, uploadForLater, type InboxItem, type InstagramVideo, type PostSource } from '../lib/server';
+import { createShortcutKey, deleteInboxItem, inboxEndpoint, inboxItems, itemAction, listInstagramVideos, planServerPost, refreshInbox, runServerWorkflow, runsOnServer, scheduleSync, serverHeartbeat, serverWorkflowState, syncNow, uploadForLater, type InboxItem, type InstagramVideo, type PostSource } from '../lib/server';
 import { METRICS, ensureStats, linkTikTok, listTikTokVideos, loadStats, statsBusy, statsData, statsProblem, type Metric, type StatEntry, type StatVideo, type TikTokVideo } from '../lib/server';
+import { createInvite, deleteMyAccount, listInvites, listPeople, logout, refreshMe, revokeInvite, setBlocked, type Invite, type Person } from '../lib/server';
 
 
 const root = document.getElementById('app')!;
@@ -87,6 +89,7 @@ function progressReporter(d: Delivery) {
 }
 
 function processQueue() {
+  if (!session()) return;
   const now = Date.now();
   let changed = false;
   for (const post of store.posts()) {
@@ -187,7 +190,7 @@ function shell(title: string, body: string, route: string) {
     <a class="brand" href="#/">${icons.logoMark}<span>Crosspost</span></a>
     <nav class="nav">${NAV.map((n) => `<a href="${n.href}" class="${route === n.href ? 'active' : ''}">${n.icon}<span>${n.label}</span>${n.href === '#/posts' && pending ? `<span class="count">${pending}</span>` : ''}${n.href === '#/inbox' && inboxItems().length ? `<span class="count">${inboxItems().length}</span>` : ''}</a>`).join('')}</nav>
     <div class="side-foot">
-      <a class="me" href="#/settings"><div class="avatar">${esc((u.name || 'C')[0]!.toUpperCase())}</div><div class="me-text"><b>${esc(u.name || 'Dein Crosspost')}</b><small>${u.email === store.LOCAL_EMAIL ? 'Einstellungen' : esc(u.email)}</small></div></a>
+      <a class="me" href="#/settings"><div class="avatar">${esc((u.name || 'C')[0]!.toUpperCase())}</div><div class="me-text"><b>${esc(u.name || 'Dein Crosspost')}</b><small>${esc(session()?.user.email ?? u.email)}</small></div></a>
     </div>
   </aside>
   <div class="scrim" data-action="close-menu"></div>
@@ -291,20 +294,22 @@ function newDraft(editId?: string): Draft {
 
 let inboxLoading: string | null = null;
 
-/** A video shared from the iPhone: sign in with the link's one-time code if needed, then put it into a new post. */
-async function openInboxVideo(id: string, code: string | null) {
+// Loading this inbox video failed: don't try again on every redraw (a button tries again).
+let inboxFailed: string | null = null;
+
+/** A video shared from the iPhone: put it into a new post. */
+async function openInboxVideo(id: string) {
   inboxLoading = id;
+  inboxFailed = null;
   render();
   try {
-    if (code && !hasServerSession()) await linkWithCode(code);
-    // Drop the one-time code from the address, so a reload doesn't try it again.
-    history.replaceState(null, '', `#/create?inbox=${encodeURIComponent(id)}`);
     await syncNow();
     const item = (await refreshInbox()).find((x) => x.id === id);
     if (!item) { toast('Dieses Video ist nicht mehr in deinem Eingang'); location.hash = '#/inbox'; return; }
     draft = inboxDraft(item);
     makeThumb({ type: item.type }, item.url).then((t) => { if (draft?.inbox?.id === id && t) { draft.thumb = t; render(); } });
   } catch (e) {
+    inboxFailed = id;
     toast((e as Error).message);
   } finally {
     inboxLoading = null;
@@ -321,10 +326,10 @@ function inboxDraft(item: InboxItem): Draft {
 function viewCreate(params: URLSearchParams) {
   const editId = params.get('edit') ?? undefined;
   const inboxId = params.get('inbox');
-  if (inboxId && draft?.inbox?.id !== inboxId && inboxLoading !== inboxId) {
+  if (inboxId && draft?.inbox?.id !== inboxId && inboxLoading !== inboxId && inboxFailed !== inboxId) {
     const item = inboxItems().find((x) => x.id === inboxId);
-    if (item && !params.get('link')) draft = inboxDraft(item);
-    else queueMicrotask(() => openInboxVideo(inboxId, params.get('link')));
+    if (item) draft = inboxDraft(item);
+    else queueMicrotask(() => openInboxVideo(inboxId));
   }
   if (!draft || (editId && draft.id !== editId) || (!editId && !inboxId && store.posts().some((p) => p.id === draft!.id))) draft = newDraft(editId);
   const d = draft;
@@ -333,6 +338,7 @@ function viewCreate(params: URLSearchParams) {
   const media = d.mediaName
     ? `<div class="media-chosen"><div class="thumb">${d.thumb ? `<img src="${esc(d.thumb)}" alt="">` : icons.play}</div><div class="post-main"><b>${esc(d.mediaName)}</b><small>${d.ig ? `Von Instagram${d.ig.permalink ? ` · <a href="${esc(d.ig.permalink)}" target="_blank" rel="noopener">öffnen</a>` : ''}` : d.inbox ? `Aus deinem Eingang · ${fmtSize(d.mediaSize)}` : `${esc(d.mediaType || 'Datei')} · ${fmtSize(d.mediaSize)}`}</small></div><button class="btn small" data-action="${d.ig ? 'pick-ig' : 'pick-media'}">Ersetzen</button><button class="icon-btn" data-action="clear-media" aria-label="Entfernen">${icons.trash}</button></div>`
     : inboxLoading ? `<div class="drop">${icons.upload}<b>Video wird aus deinem Eingang geladen…</b></div>`
+    : inboxFailed && inboxFailed === inboxId ? `<div class="drop">${icons.upload}<b>Das Video aus deinem Eingang konnte nicht geladen werden.</b><button class="btn small" data-action="inbox-retry" style="margin-top:10px">Nochmal versuchen</button></div>`
     : `<label class="drop" id="drop">${icons.upload}<b>Video oder Bild hierher ziehen</b><span>oder klicken und Datei auswählen · MP4, MOV, JPG, PNG</span></label>${ig ? `<button class="btn small" data-action="pick-ig" style="margin-top:10px">${badge('instagram', 18)}Video von Instagram übernehmen</button>` : ''}`;
   return shell(editId ? 'Post bearbeiten' : 'Post erstellen', `
     <div class="composer">
@@ -628,7 +634,7 @@ async function setMedia(file: File) {
 function viewInbox() {
   const items = inboxItems();
   return shell('Eingang', `
-    <p class="sub">Hier landen Videos, die du vom iPhone teilst (z. B. aus der Edits-App). Mach daraus einen Post – hier oder auf jedem anderen Gerät.${hasServerSession() ? '' : ' Verbinde zuerst Instagram, damit der Server dich erkennt.'}</p>
+    <p class="sub">Hier landen Videos, die du vom iPhone teilst (z. B. aus der Edits-App). Mach daraus einen Post – hier oder auf jedem anderen Gerät.</p>
     <section class="card">${items.length ? items.map((v) => `<div class="post-row">
       <a class="thumb" href="#/create?inbox=${encodeURIComponent(v.id)}" aria-label="Post erstellen">${icons.play}</a>
       <div class="post-main"><a class="post-link" href="#/create?inbox=${encodeURIComponent(v.id)}"><b>${esc(v.name)}</b></a><small>${fmtDate(v.created_at)} · ${fmtSize(v.size)}</small></div>
@@ -1039,7 +1045,8 @@ function viewAccounts() {
     </section>`;
   };
   return shell('Verbundene Konten', `
-    <p class="sub">Verbinde die Konten, von denen du postest, und die, auf denen du veröffentlichst. Pro Plattform kannst du mehrere Konten verbinden. Facebook, Instagram, TikTok, YouTube und Snapchat nutzen die Anmeldung der jeweiligen Plattform, sobald sie unter <a href="#/settings">Einstellungen → Integrationen</a> eingerichtet sind.</p>
+    <p class="sub">Verbinde die Konten, von denen du postest, und die, auf denen du veröffentlichst. Pro Plattform kannst du mehrere Konten verbinden. Deine Konten sieht und nutzt nur du.${isOwner() ? ' Facebook, Instagram, TikTok, YouTube und Snapchat nutzen die Anmeldung der jeweiligen Plattform, sobald sie unter <a href="#/settings">Einstellungen → Integrationen</a> eingerichtet sind.' : ''}</p>
+    ${isOwner() ? '' : `<p class="notice-box" style="margin:0 0 20px">Crosspost ist noch im Testbetrieb: Instagram, Facebook und TikTok lassen sich erst verbinden, wenn dich die Person, die dich eingeladen hat, dort als Tester eingetragen hat. Bei YouTube zeigt Google den Hinweis „App nicht überprüft“ – über „Erweitert“ geht es weiter.</p>`}
     <div class="acc-grid">${PLATFORMS.map((p) => card(p.id)).join('')}</div>`, '#/accounts');
 }
 
@@ -1084,22 +1091,70 @@ function shortcutSteps(key: string) {
   </div>`;
 }
 
+// ---------- the owner: people and invitations ----------
+let people: { users: Person[]; invites: Invite[] } | null = null;
+let peopleError: string | null = null;
+let peopleLoading = false;
+// A new invitation link stays on screen until the page is reloaded (it is shown only once).
+let inviteShown: { url: string; note: string | null } | null = null;
+
+function loadPeople() {
+  if (peopleLoading) return;
+  peopleLoading = true;
+  Promise.all([listPeople(), listInvites()])
+    .then(([users, invites]) => { people = { users, invites }; peopleError = null; })
+    .catch((e: Error) => { peopleError = e instanceof TypeError ? 'Der Server ist gerade nicht erreichbar – versuch es gleich noch einmal.' : e.message; })
+    .finally(() => { peopleLoading = false; store.notify(); });
+}
+
+function peopleCard() {
+  const now = Date.now();
+  const who = (u: Person) => u.name || u.email || 'Ohne Namen';
+  const users = people?.users ?? [];
+  const invites = people?.invites ?? [];
+  const inviteState = (i: Invite) => (i.used_at ? `benutzt von ${esc(i.used_by_name || i.used_by_email || 'einer gelöschten Person')} am ${fmtDate(i.used_at)}` : i.expires_at < now ? 'abgelaufen' : `offen bis ${fmtDate(i.expires_at)}`);
+  return `<section class="card stack" style="margin-top:20px" id="people">
+    <div><h2>Personen &amp; Einladungen</h2><p class="sub" style="margin:0">Lade andere per Link ein. Jede Person meldet sich mit Google an und hat ihren eigenen Bereich – eigene Konten, Workflows, Videos und Statistiken. Du siehst hier nur Namen und Zahlen, nie ihre Konten oder Videos. Ein Link gilt 14 Tage und für genau eine Person.</p></div>
+    <form class="row" id="invite-form"><input class="input" id="invite-note" maxlength="80" placeholder="Für wen? (z. B. Name, optional)" autocomplete="off" style="flex:1;min-width:200px"><button class="btn primary" type="submit">Einladungslink erstellen</button></form>
+    ${inviteShown ? `<div><label class="field-label" for="invite-url">Einladungslink${inviteShown.note ? ` für ${esc(inviteShown.note)}` : ''}</label><div class="copy-row"><input class="input" id="invite-url" readonly value="${esc(inviteShown.url)}" onclick="this.select()" style="flex:1"><button class="btn small" data-action="copy-value" data-v="invite-url">Kopieren</button></div><div class="hint">Schick den Link nur an diese Person – wer ihn hat, kann sich damit einmal anmelden. Er wird nur jetzt angezeigt.</div></div>` : ''}
+    <p class="notice-box">Testbetrieb: Solange Meta, TikTok und Google Crosspost noch nicht geprüft haben, kann eine eingeladene Person ihre Konten erst verbinden, wenn du sie dort einträgst – bei Meta als Tester der App, bei TikTok als Zielnutzer der Sandbox. YouTube zeigt ihr den Hinweis „App nicht überprüft“ (über „Erweitert“ geht es weiter).</p>
+    ${peopleError ? `<p class="notice-box">${esc(peopleError)}</p>` : ''}
+    ${people ? `<div><h3 class="mini-h">Personen</h3>${users.map((u) => `<div class="post-row">
+      <div class="avatar">${esc(who(u)[0]!.toUpperCase())}</div>
+      <div class="post-main"><b>${esc(who(u))}</b>${u.role === 'owner' ? ' <span class="tag live">Besitzer</span>' : ''}${u.disabled_at ? ' <span class="tag">gesperrt</span>' : ''}<small>${u.email ? `${esc(u.email)} · ` : ''}${accountsText(u.accounts)} · ${u.posts} ${u.posts === 1 ? 'Post' : 'Posts'} · ${u.last_login ? `zuletzt angemeldet ${fmtDate(u.last_login)}` : 'noch nicht mit Google angemeldet'}</small></div>
+      <div class="post-actions">${u.role === 'owner' ? '' : `<button class="btn small ${u.disabled_at ? '' : 'danger'}" data-action="${u.disabled_at ? 'unblock' : 'block'}" data-id="${esc(u.id)}">${u.disabled_at ? 'Entsperren' : 'Sperren'}</button>`}</div>
+    </div>`).join('')}</div>
+    <div><h3 class="mini-h">Einladungen</h3>${invites.length ? invites.map((i) => `<div class="post-row">
+      <div class="post-main"><b>${esc(i.note || 'Einladung')}</b><small>erstellt ${fmtDate(i.created_at)} · ${inviteState(i)}</small></div>
+      <div class="post-actions">${i.used_at ? '' : `<button class="btn small" data-action="revoke-invite" data-id="${esc(i.id)}">${i.expires_at < now ? 'Entfernen' : 'Zurückziehen'}</button>`}</div>
+    </div>`).join('') : '<p class="sub" style="margin:8px 0 0">Noch keine Einladungen.</p>'}</div>` : peopleError ? '' : '<p class="sub" style="margin:0">Wird geladen…</p>'}
+  </section>`;
+}
+
 function viewSettings() {
   const u = store.currentUser()!;
+  const me = session()!.user;
   let zones: string[] = [];
   try { zones = (Intl as unknown as { supportedValuesOf(k: string): string[] }).supportedValuesOf('timeZone'); } catch { zones = [u.timezone]; }
   if (!zones.includes(u.timezone)) zones.unshift(u.timezone);
   return shell('Einstellungen', `
     <div class="grid-2">
-      <form class="card stack" id="settings-form">
-        <h2>Profil</h2>
-        <div><label class="field-label" for="s-name">Name</label><input class="input" id="s-name" value="${esc(u.name)}"></div>
-        <div><label class="field-label" for="s-tz">Zeitzone</label><select class="select" id="s-tz">${zones.map((z) => `<option ${z === u.timezone ? 'selected' : ''}>${z}</option>`).join('')}</select></div>
-        <div class="row" style="justify-content:flex-end"><button class="btn primary" type="submit">Änderungen speichern</button></div>
-      </form>
+      <div class="stack">
+        <form class="card stack" id="settings-form">
+          <h2>Profil</h2>
+          <div><label class="field-label" for="s-name">Name</label><input class="input" id="s-name" value="${esc(u.name)}"></div>
+          <div><label class="field-label" for="s-tz">Zeitzone</label><select class="select" id="s-tz">${zones.map((z) => `<option ${z === u.timezone ? 'selected' : ''}>${z}</option>`).join('')}</select></div>
+          <div class="row" style="justify-content:flex-end"><button class="btn primary" type="submit">Änderungen speichern</button></div>
+        </form>
+        <section class="card stack">
+          <h2>Anmeldung</h2>
+          <p class="sub" style="margin:0">Angemeldet mit Google als <b>${esc(me.email ?? '')}</b>${me.role === 'owner' ? ' <span class="tag live">Besitzer</span>' : ''}. Deine Konten, Workflows, Videos und Statistiken gehören nur zu diesem Google-Konto – niemand sonst sieht oder nutzt sie.</p>
+          <div class="row"><button class="btn" data-action="logout">Abmelden</button>${me.role === 'owner' ? '' : '<button class="btn danger" data-action="delete-me">Konto löschen</button>'}</div>
+        </section>
+      </div>
       <section class="card stack">
         <h2>Deine Daten</h2>
-        <p class="sub">Deine Posts werden in diesem Browser gespeichert. Verbundene Konten und Workflows liegen zusätzlich auf dem Server, die Anmeldungen verschlüsselt – so gehen Posts auch raus, wenn diese Seite geschlossen ist, und jedes deiner Geräte zeigt dieselben Konten.</p>
+        <p class="sub">Deine Posts werden in diesem Browser gespeichert. Verbundene Konten und Workflows liegen zusätzlich auf dem Server, die Anmeldungen verschlüsselt – so gehen Posts auch raus, wenn diese Seite geschlossen ist, und jedes deiner Geräte zeigt dieselben Konten, sobald du dich dort mit Google anmeldest.</p>
         <div class="row"><button class="btn" data-action="export">Meine Daten herunterladen</button><button class="btn danger" data-action="wipe">Posts &amp; Workflows löschen</button></div>
         <h2 style="margin-top:24px">Videos in diesem Browser</h2>
         <p class="sub">Videos, die du postest, werden hier aufbewahrt (bis 1 GB pro Video) – so kannst du einen Post noch einmal ansehen und erneut posten. <span id="kept-usage"></span></p>
@@ -1112,17 +1167,82 @@ function viewSettings() {
         <p class="sub">Konten mit <b>Live</b> veröffentlichen wirklich, bei Konten mit <b>Demo</b> wird das Veröffentlichen nur simuliert. Posts mit Video und Workflows von Instagram laufen über den Server – rund um die Uhr.</p>
       </section>
     </div>
-    ${integrationsCard()}`, '#/settings');
+    ${me.role === 'owner' ? peopleCard() + integrationsCard() : ''}`, '#/settings');
+}
+
+// ---------- signing in ----------
+const INVITE_KEY = 'crosspost:invite';
+/** Why the sign-in shows (e.g. the session ended); shown once on the sign-in screen. */
+let gateNotice: string | null = (() => {
+  try { const n = sessionStorage.getItem('crosspost:notice'); sessionStorage.removeItem('crosspost:notice'); return n; } catch { return null; }
+})();
+
+/** The invitation this tab came with (kept while the person signs in with Google). */
+function pendingInvite(params: URLSearchParams): string | null {
+  const fromUrl = params.get('invite');
+  try {
+    if (fromUrl && /^[0-9a-f]{48}$/.test(fromUrl)) { sessionStorage.setItem(INVITE_KEY, fromUrl); return fromUrl; }
+    return sessionStorage.getItem(INVITE_KEY);
+  } catch {
+    return fromUrl;
+  }
+}
+
+function viewGate(params: URLSearchParams) {
+  const invite = pendingInvite(params);
+  const c = integrations();
+  const ready = !!(c.serverUrl && c.youtube);
+  const before = !invite && !!legacyKey(store.currentUser()?.email);
+  const title = invite ? 'Du wurdest zu Crosspost eingeladen' : 'Bei Crosspost anmelden';
+  const text = invite
+    ? 'Melde dich mit deinem Google-Konto an. Du bekommst einen eigenen Bereich: Deine Konten, Workflows und Videos siehst und nutzt nur du.'
+    : before
+      ? 'Crosspost hat jetzt eine eigene Anmeldung. Melde dich einmal mit deinem Google-Konto an – deine verbundenen Konten, Workflows und Posts bleiben erhalten und gehören dann zu diesem Google-Konto.'
+      : 'Melde dich mit deinem Google-Konto an. Neu bei Crosspost? Dann brauchst du einen Einladungslink.';
+  return `<div class="gate"><div class="card gate-card">
+    <div class="gate-brand">${icons.logoMark}<span>Crosspost</span></div>
+    <h1>${title}</h1>
+    <p class="sub">${text}</p>
+    ${gateNotice ? `<p class="gate-notice">${esc(gateNotice)}</p>` : ''}
+    <button class="btn google-btn" data-action="google-login" ${ready ? '' : 'disabled'}>${icons.google}<span>Mit Google anmelden</span></button>
+    ${ready ? '' : '<p class="hint">Die Anmeldung ist auf dieser Seite noch nicht eingerichtet.</p>'}
+    <p class="hint">Crosspost erfährt von Google nur deinen Namen und deine E-Mail-Adresse. <a href="${url('privacy/')}">Datenschutz</a> · <a href="${url('terms/')}">Nutzungsbedingungen</a></p>
+  </div></div>`;
+}
+
+/** Signed in, but the link is an invitation: it is meant for someone else (or another Google account). */
+function viewJoinSignedIn() {
+  const me = session()!.user;
+  return shell('Einladung', `<section class="card stack" style="max-width:600px">
+    <h2>Du bist schon angemeldet</h2>
+    <p class="sub" style="margin:0">Du bist als <b>${esc(me.email ?? '')}</b> bei Crosspost angemeldet. Eine Einladung ist für eine neue Person gedacht – öffne den Link am besten in ihrem Browser. Willst du sie hier mit einem anderen Google-Konto nutzen, melde dich zuerst ab.</p>
+    <div class="row"><a class="btn" href="#/">Zur Übersicht</a><button class="btn primary" data-action="logout" data-v="join">Abmelden und Einladung nutzen</button></div>
+  </section>`, '#/join');
 }
 
 // ---------- router ----------
 function render() {
   const [path, query] = (location.hash.slice(1) || '/').split('?');
   const params = new URLSearchParams(query);
+  if (!session()) {
+    // After signing in, go where the person wanted to go (e.g. a video shared from the iPhone).
+    try {
+      if (path !== '/' && path !== '/join') {
+        params.delete('link');
+        const q = params.toString();
+        sessionStorage.setItem('crosspost:after-login', `#${path}${q ? `?${q}` : ''}`);
+      }
+    } catch { /* private mode */ }
+    root.innerHTML = viewGate(params);
+    document.title = 'Anmelden – Crosspost';
+    return;
+  }
+  if (path === '/join') pendingInvite(params);
   const views: Record<string, () => string> = {
     '/': viewDashboard, '/create': () => viewCreate(params), '/posts': viewPosts, '/calendar': viewCalendar,
     '/workflows': viewWorkflows, '/workflows/new': () => viewWorkflowEdit(params), '/workflows/edit': () => viewWorkflowEdit(params),
     '/accounts': viewAccounts, '/settings': viewSettings, '/post': () => viewPost(params), '/inbox': viewInbox, '/stats': viewStats,
+    '/join': viewJoinSignedIn,
   };
   const view = views[path!] ?? viewDashboard;
   const scroll = window.scrollY;
@@ -1191,8 +1311,23 @@ function mount(path: string) {
       location.hash = '#/workflows';
     });
   }
+  if (path === '/settings' && isOwner() && !people && !peopleError) loadPeople();
   if (path === '/settings') {
-    root.querySelector<HTMLFormElement>('#integrations-form')!.addEventListener('submit', (e) => {
+    root.querySelector<HTMLFormElement>('#invite-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const input = root.querySelector<HTMLInputElement>('#invite-note')!;
+      const note = input.value.trim();
+      createInvite(note).then((r) => {
+        inviteShown = { url: r.url, note: r.invite.note };
+        input.value = '';
+        input.blur();
+        toast('Einladungslink erstellt');
+        people = null;
+        loadPeople();
+        render();
+      }, (err: Error) => toast(err.message));
+    });
+    root.querySelector<HTMLFormElement>('#integrations-form')?.addEventListener('submit', (e) => {
       e.preventDefault();
       const values: Record<string, string> = {};
       root.querySelectorAll<HTMLInputElement>('[data-int]').forEach((i) => { values[i.dataset.int!] = i.value.trim(); });
@@ -1309,11 +1444,54 @@ root.addEventListener('click', (e) => {
       a.click();
       break;
     }
+    case 'google-login': {
+      const [, query] = (location.hash.slice(1) || '/').split('?');
+      const invite = pendingInvite(new URLSearchParams(query));
+      (el as HTMLButtonElement).disabled = true;
+      startGoogleLogin(invite ?? undefined).catch((err: Error) => { (el as HTMLButtonElement).disabled = false; toast(err.message); });
+      break;
+    }
+    case 'logout': {
+      const go = () => {
+        root.querySelectorAll<HTMLButtonElement>('[data-action="logout"]').forEach((b) => { b.disabled = true; b.textContent = 'Wird abgemeldet…'; });
+        logout();
+      };
+      // Posts kept in this browser publish with its sign-ins to the platforms – they are gone after signing out.
+      const waiting = store.posts().filter((p) => p.deliveries.some((d) => (d.status === 'scheduled' || d.status === 'draft') && store.account(d.accountId)?.auth)).length;
+      if (waiting) confirmBox('Abmelden?', `In diesem Browser ${waiting === 1 ? 'wartet noch 1 Post' : `warten noch ${waiting} Posts`}, die von hier aus veröffentlicht werden. Nach dem Abmelden gehen sie nicht mehr raus – veröffentliche sie vorher oder erstelle sie danach mit Video noch einmal.`, 'Trotzdem abmelden', go);
+      else go();
+      break;
+    }
+    case 'delete-me': confirmBox('Dein Crosspost-Konto löschen?', 'Alles, was Crosspost für dich speichert, wird gelöscht: verbundene Konten, Workflows, geplante Posts, Videos auf dem Server und Statistiken. Bereits veröffentlichte Posts bleiben auf den Plattformen. Das lässt sich nicht rückgängig machen.', 'Endgültig löschen', () => {
+      // Server posts keep their video here as "srv-<id>", like the posts made in this browser.
+      const ids = store.allPosts().map((p) => p.id);
+      deleteMyAccount(() => Promise.all(ids.map((pid) => forgetVideo(pid).catch(() => {})))).catch((err: Error) => toast(err.message));
+    }); break;
+    case 'block': case 'unblock': {
+      const u = people?.users.find((x) => x.id === id);
+      if (!u) break;
+      const name = u.name || u.email || 'Diese Person';
+      const go = () => setBlocked(u.id, action === 'block').then(() => { toast(action === 'block' ? `${name} ist gesperrt` : `${name} ist entsperrt`); loadPeople(); }, (err: Error) => toast(err.message));
+      if (action === 'block') confirmBox(`${name} sperren?`, 'Die Person wird überall abgemeldet und kann sich nicht mehr anmelden. Ihre Workflows und geplanten Posts pausieren. Ihre Daten bleiben erhalten – du kannst sie jederzeit wieder entsperren.', 'Sperren', go);
+      else go();
+      break;
+    }
+    case 'inbox-retry': inboxFailed = null; render(); break;
+    case 'revoke-invite': if (id) revokeInvite(id).then(() => { toast('Einladung entfernt'); loadPeople(); }, (err: Error) => toast(err.message)); break;
     case 'wipe': confirmBox('Alle Posts und Workflows löschen?', 'Verbundene Konten bleiben. Das lässt sich nicht rückgängig machen.', 'Alle löschen', () => { store.posts().slice().forEach((p) => store.deletePost(p.id)); store.workflows().slice().forEach((w) => store.deleteWorkflow(w.id)); scheduleSync(); toast('Gelöscht'); }); break;
   }
 });
 
-window.addEventListener('hashchange', () => { root.querySelector('.shell')?.classList.remove('open'); window.scrollTo(0, 0); render(); });
+window.addEventListener('hashchange', () => { root.querySelector('.shell')?.classList.remove('open'); window.scrollTo(0, 0); peopleError = null; render(); });
+// Signed in or out in another tab: start over with that.
+window.addEventListener('storage', (e) => { if (e.key === 'crosspost:session') location.reload(); });
+// The session ended (signed out, expired, blocked): start over on the sign-in, so nothing of this
+// person stays on the page. Signed out on purpose: the platform sign-ins leave this browser too.
+onSignedOut((reason, byUser) => {
+  store.closeProfile(byUser);
+  try { if (reason) sessionStorage.setItem('crosspost:notice', reason); } catch { /* private mode */ }
+  location.reload();
+});
 // Re-render on data changes, but never while typing in the composer or a form.
 store.onChange(() => {
   const a = document.activeElement;
@@ -1332,8 +1510,12 @@ setInterval(processQueue, 4000);
 const heartbeat = () => serverHeartbeat().catch((e: Error) => console.warn('Server workflows:', e.message));
 setInterval(heartbeat, 20_000);
 
-if (store.currentUser()) {
+function afterSignIn() {
+  gateNotice = null;
   render();
   processQueue();
   syncNow().catch((e: Error) => console.warn('Workflow sync failed:', e.message)).finally(heartbeat);
+  refreshMe().catch(() => {});
 }
+
+if (session()) afterSignIn(); else render();

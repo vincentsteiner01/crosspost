@@ -7,7 +7,8 @@
 //   PUT  /media            keep an uploaded video at a public address
 //   POST /publish          publish a video to Facebook, Instagram or TikTok
 //   POST /publish/status   Instagram: publish the Reel once processed; TikTok: is the post through?
-//   /api/…                 server-side workflows (see workflows.js); PUT /media needs its session
+//   /api/…                 sign-in with Google, invitations (users.js) and server-side workflows (workflows.js)
+// Everything except GET /media/… and the sign-in itself needs a Crosspost session (Bearer key).
 // A cron (wrangler.toml [triggers]) runs the workflows while the site is closed; a second one,
 // hourly, reads the statistics (stats.js).
 //
@@ -15,7 +16,7 @@
 //   FACEBOOK_APP_ID, FACEBOOK_APP_SECRET   (the Meta app – used for Facebook and Instagram)
 //   TIKTOK_CLIENT_KEY, TIKTOK_CLIENT_SECRET
 //   SNAPCHAT_CLIENT_ID, SNAPCHAT_CLIENT_SECRET (optional; the site can also sign in to Snapchat alone)
-//   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET   (YouTube: lasting access, so scheduled uploads work later)
+//   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET   (the Crosspost sign-in, and YouTube with lasting access)
 // Settings (wrangler.toml [vars]):
 //   ALLOWED_ORIGIN    the site's address, e.g. https://<name>.github.io
 //   TIKTOK_PRIVACY    privacy level for TikTok posts (unaudited apps may only post SELF_ONLY)
@@ -55,21 +56,20 @@ export default {
       if (env.TIKTOK_VERIFICATION_FILENAME && url.pathname === `/${env.TIKTOK_VERIFICATION_FILENAME}`) {
         return new Response(env.TIKTOK_VERIFICATION_CONTENT || '', { headers: { 'Content-Type': 'text/plain' } });
       }
-      if (request.method === 'POST' && url.pathname === '/oauth/exchange') return json(await exchange(await request.json(), env));
-      if (request.method === 'POST' && url.pathname === '/oauth/refresh') return json(await refresh(await request.json(), env));
-      if (request.method === 'PUT' && url.pathname === '/media') {
-        await engine.requireUser(request, env);
-        return json(await putMedia(request, env, url));
-      }
+      // Everything that uses the app secrets or stores files needs a Crosspost sign-in (users.js).
+      const signedIn = () => engine.requireUser(request, env);
+      if (request.method === 'POST' && url.pathname === '/oauth/exchange') { await signedIn(); return json(await exchange(await request.json(), env)); }
+      if (request.method === 'POST' && url.pathname === '/oauth/refresh') { await signedIn(); return json(await refresh(await request.json(), env)); }
+      if (request.method === 'PUT' && url.pathname === '/media') return json(await putMedia(request, env, url, await signedIn()));
       if (request.method === 'GET' && url.pathname.startsWith('/media/')) return getMedia(env, url.pathname.slice(7), cors);
-      if (request.method === 'POST' && url.pathname === '/publish') return json(await publish(await request.json(), env));
-      if (request.method === 'POST' && url.pathname === '/publish/status') return json(await publishStatus(await request.json()));
+      if (request.method === 'POST' && url.pathname === '/publish') { await signedIn(); return json(await publish(await request.json(), env)); }
+      if (request.method === 'POST' && url.pathname === '/publish/status') { await signedIn(); return json(await publishStatus(await request.json())); }
       if (url.pathname === '/') return json({ ok: true, service: 'crosspost' });
       const api = await engine.handle(request, env, url);
       if (api !== undefined) return json(api);
       return json({ error: 'Nicht gefunden' }, 404);
     } catch (e) {
-      return json({ error: e.message || String(e) }, e instanceof HttpError ? e.status : 400);
+      return json({ error: e.message || String(e), ...(e instanceof HttpError && e.code ? { code: e.code } : {}) }, e instanceof HttpError ? e.status : 400);
     }
   },
 };
@@ -252,11 +252,12 @@ async function refresh({ platform, refresh_token }, env) {
 // R2 lifecycle rules by prefix: tmp/ (published right away) and wf/ (workflow copies)
 // go after a day or two, sched/ (planned posts) after 60 days – or as soon as every
 // destination has the video.
-async function putMedia(request, env, url) {
+async function putMedia(request, env, url, userId) {
   if (!env.MEDIA) throw new Error('R2-Bucket MEDIA ist nicht eingebunden');
   const name = (url.searchParams.get('name') || 'video.mp4').replace(/[^\w.-]+/g, '_').slice(-80);
   const prefix = url.searchParams.get('purpose') === 'schedule' ? 'sched' : 'tmp';
-  const key = `${prefix}/${crypto.randomUUID()}-${name}`;
+  // Under the person's id: a planned post may only use its owner's files.
+  const key = `${prefix}/${userId}/${crypto.randomUUID()}-${name}`;
   await env.MEDIA.put(key, request.body, { httpMetadata: { contentType: request.headers.get('Content-Type') || 'video/mp4' } });
   return { url: `${url.origin}/media/${key}`, key };
 }

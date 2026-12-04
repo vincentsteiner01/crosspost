@@ -1,44 +1,35 @@
 // Workflows with an Instagram source run on our server (server/workflows.js),
-// so they keep working while this page is closed. This file holds the session
-// with the server, hands workflows over and reads back what they picked up.
+// so they keep working while this page is closed. This file talks to the server with
+// the Crosspost session (session.ts), hands workflows over and reads back what they
+// picked up. Everything on the server belongs to the person signed in.
 import { integrations } from './config';
+import { session, sessionKey, setSession, signedOut, type Me } from './session';
 import * as store from './store';
-import type { Account, CloudAccount, CloudWorkflow, DeliveryStatus, Post, Workflow } from './store';
+import type { CloudAccount, CloudWorkflow, DeliveryStatus, Post, Workflow } from './store';
 
-const keyName = () => `crosspost:server:${(store.currentUser()?.email ?? '').toLowerCase()}`;
-const getKey = () => { try { return localStorage.getItem(keyName()); } catch { return null; } };
-const setKey = (k: string | null) => { try { if (k) localStorage.setItem(keyName(), k); else localStorage.removeItem(keyName()); } catch { /* private mode */ } };
-
+const getKey = sessionKey;
 const serverUrl = () => integrations().serverUrl;
 export const hasServerSession = () => !!getKey();
 
-/** A connected account proves to the server who you are; Instagram's sign-in never expires. */
-function identityAccount(): Account | undefined {
-  const live = store.accounts().filter((a) => a.auth && (!a.auth.expiresAt || a.auth.expiresAt > Date.now() + 60_000));
-  return ['instagram', 'youtube', 'tiktok', 'facebook'].map((p) => live.find((a) => a.platform === p)).find(Boolean);
+function requireKey(): string {
+  const key = getKey();
+  if (key) return key;
+  signedOut();
+  throw new Error('Bitte melde dich bei Crosspost an.');
 }
 
-async function sessionKey(): Promise<string> {
-  const existing = getKey();
-  if (existing) return existing;
-  const acc = identityAccount();
-  if (!acc?.auth) throw new Error('Verbinde zuerst Instagram, YouTube oder TikTok – an diesem Konto erkennt dich der Server.');
-  const res = await fetch(`${serverUrl()}/api/session`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ platform: acc.platform, access_token: acc.auth.accessToken, account_id: acc.auth.remoteId }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.key) throw new Error(data.error || `Der Server antwortete mit ${res.status}`);
-  setKey(data.key);
-  return data.key;
+/** The server no longer accepts this session: back to the sign-in, with its reason. */
+async function checkSignedIn(res: Response) {
+  if (res.status !== 401 && res.status !== 403) return;
+  const data = await res.clone().json().catch(() => ({}));
+  if (res.status === 401) signedOut(data.error || 'Deine Anmeldung ist abgelaufen – melde dich neu an.');
+  else if (data.code === 'blocked') signedOut(data.error);
 }
 
-/** A request with the server session; an ended session is set up again once. */
+/** A request with the Crosspost session. */
 export async function authedFetch(path: string, init: RequestInit = {}): Promise<Response> {
-  const send = async () => fetch(`${serverUrl()}${path}`, { ...init, headers: { ...(init.headers as Record<string, string> | undefined), Authorization: `Bearer ${await sessionKey()}` } });
-  let res = await send();
-  if (res.status === 401) { setKey(null); res = await send(); }
+  const res = await fetch(`${serverUrl()}${path}`, { ...init, headers: { ...(init.headers as Record<string, string> | undefined), Authorization: `Bearer ${requireKey()}` } });
+  await checkSignedIn(res);
   return res;
 }
 
@@ -55,13 +46,41 @@ export function runsOnServer(w: Workflow) {
   return !!serverUrl() && src?.platform === 'instagram' && store.isLive(src);
 }
 
-/** Sign this browser in with a one-time code from a link (e.g. the one the iPhone Shortcut opens). */
-export async function linkWithCode(code: string) {
-  const res = await fetch(`${serverUrl()}/api/link`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.key) throw new Error(data.error || `Der Server antwortete mit ${res.status}`);
-  setKey(data.key);
+// ---------- the person and, for the owner, everyone else ----------
+export interface Person { id: string; name: string | null; email: string | null; role: 'owner' | 'member'; created_at: number; last_login: number | null; disabled_at: number | null; google: boolean; accounts: number; posts: number }
+export interface Invite { id: string; note: string | null; created_at: number; expires_at: number; used_at: number | null; used_by_name?: string | null; used_by_email?: string | null }
+
+/** Ask the server who is signed in (name, role) and keep it with the session. */
+export async function refreshMe() {
+  const s = session();
+  if (!s || !serverUrl()) return;
+  const me = await api<Me>('/api/me');
+  // Only if this browser still has the same session (no sign-in in another tab meanwhile).
+  if (session()?.key === s.key && JSON.stringify(me) !== JSON.stringify(s.user)) { setSession({ key: s.key, user: me }); store.notify(); }
 }
+
+/** Sign out: hand over the latest changes (a few seconds at most), end the session on the server and here. */
+export async function logout() {
+  const key = getKey();
+  await Promise.race([syncNow().catch(() => {}), new Promise((r) => setTimeout(r, 3000))]);
+  if (key) fetch(`${serverUrl()}/api/logout`, { method: 'POST', headers: { Authorization: `Bearer ${key}` }, keepalive: true }).catch(() => {});
+  signedOut(undefined, true);
+}
+
+/** Delete the person's Crosspost account and everything the server keeps for them; then nothing of them stays here either. */
+export async function deleteMyAccount(cleanup?: () => Promise<unknown>) {
+  await api('/api/me', 'DELETE');
+  await cleanup?.().catch(() => {});
+  const who = store.currentUser()?.email;
+  if (who) store.wipeProfile(who);
+  signedOut('Dein Crosspost-Konto wurde gelöscht.', true);
+}
+
+export const listPeople = () => api<{ users: Person[] }>('/api/users').then((r) => r.users);
+export const listInvites = () => api<{ invites: Invite[] }>('/api/invites').then((r) => r.invites);
+export const createInvite = (note: string) => api<{ invite: Invite; url: string }>('/api/invites', 'POST', { note });
+export const revokeInvite = (id: string) => api(`/api/invites/${encodeURIComponent(id)}`, 'DELETE');
+export const setBlocked = (id: string, blocked: boolean) => api(`/api/users/${encodeURIComponent(id)}/${blocked ? 'block' : 'unblock'}`, 'POST');
 
 let syncing: Promise<void> | null = null;
 /**
@@ -74,8 +93,7 @@ export function syncNow(): Promise<void> {
 }
 
 async function doSync() {
-  if (!serverUrl()) return;
-  if (!getKey() && !store.accounts().some((a) => a.auth)) return; // nothing to sign in with yet
+  if (!serverUrl() || !getKey()) return;
   const st = await api<{ accounts: CloudAccount[]; workflows: (CloudWorkflow & { last_checked: number | null; last_error: string | null })[] }>('/api/state');
   store.mergeCloudState(st.accounts, st.workflows);
   flowState = new Map(st.workflows.map((w) => [w.id, { id: w.id, active: w.active ? 1 : 0, last_checked: w.last_checked, last_error: w.last_error }]));
@@ -128,8 +146,8 @@ export async function uploadForLater(file: File, onProgress?: (pct: number) => v
     xhr.onerror = () => reject(new Error('Die Verbindung zum Server ist beim Hochladen abgebrochen.'));
     xhr.send(file);
   });
-  let res = await send(await sessionKey());
-  if (res.status === 401) { setKey(null); res = await send(await sessionKey()); }
+  const res = await send(requireKey());
+  if (res.status === 401) signedOut('Deine Anmeldung ist abgelaufen – melde dich neu an.');
   const data = (() => { try { return JSON.parse(res.body); } catch { return {}; } })();
   if (res.status === 413) throw new Error('Das Video ist zu groß für den Server (max. 100 MB).');
   if (res.status < 200 || res.status >= 300 || !data.key) throw new Error(data.error || 'Das Video konnte nicht auf den Server hochgeladen werden.');
@@ -262,7 +280,7 @@ export function loadStats(fresh = false): Promise<unknown> {
   if (statsLoading) return statsLoading;
   statsLoading = (async () => {
     if (!serverUrl()) throw new Error('Statistiken brauchen den Crosspost-Server (Einstellungen → Integrationen).');
-    if (!getKey()) await syncNow();
+    requireKey();
     const data = fresh ? await api<{ videos: StatVideo[] }>('/api/stats/refresh', 'POST') : await api<{ videos: StatVideo[] }>('/api/stats');
     stats = { videos: data.videos, at: Date.now() };
     statsError = null;

@@ -1,15 +1,14 @@
 // Server-side workflows: a new video on Instagram becomes a post on every
 // destination – also while the site is closed.
 //
-// API (everything except /api/session needs "Authorization: Bearer <session key>"):
-//   POST   /api/session               prove a connected account, get a session key
-//   PUT    /api/sync                  a device hands over its sign-ins and workflows (adds and updates; removes only what it names)
+// API (everything needs "Authorization: Bearer <session key>"; signing in, invitations
+// and the person's own account: see users.js):
+//   PUT    /api/sync                 a device hands over its sign-ins and workflows (adds and updates; removes only what it names)
 //   GET    /api/state                 accounts (without sign-ins) and workflows, for every device
 //   POST   /api/inbox                 send a video in (raw body), e.g. from the iPhone share menu; answers with a link to post it
 //   GET    /api/inbox, DELETE /api/inbox/:id
 //   POST   /api/shortcut-key          a key for the iPhone Shortcut (replaces the previous one)
-//   POST   /api/link                  { code } → session key; one-time codes come with the inbox link
-//   GET    /api/posts                 videos the workflows picked up, with one job per destination
+//   GET    /api/posts                videos the workflows picked up, with one job per destination
 //   POST   /api/workflows/:id/run     check the source now (takes the newest video if nothing is new)
 //   POST   /api/posts                 plan a post: an uploaded file or an existing Instagram video, to many accounts
 //   GET    /api/instagram/media       the videos on a connected Instagram account (to cross-post older ones)
@@ -26,6 +25,10 @@
 // address, for links the inbox hands out).
 
 import { cleanupStmts, nextCheck, statsEngine, trackStmt } from './stats.js';
+import { usersEngine } from './users.js';
+import { HttpError, newId, now } from './util.js';
+
+export { HttpError };
 
 const DESTINATIONS = ['youtube', 'tiktok', 'instagram', 'facebook'];
 const CAPTION_LIMITS = { tiktok: 2200, instagram: 2200, youtube: 5000, facebook: 63206 };
@@ -57,14 +60,6 @@ function cleanOptions(platform, o) {
 }
 const LICENSED = 'Instagram gibt dieses Video nicht zum Herunterladen frei – meist, weil es lizenzierte Musik enthält. Lade stattdessen die Originaldatei hoch.';
 
-export class HttpError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
-}
-
-const now = () => Date.now();
-const newId = () => crypto.randomUUID().replace(/-/g, '').slice(0, 20);
-const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
-const sha256 = async (s) => hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)));
 const toB64 = (u8) => { let s = ''; for (const b of u8) s += String.fromCharCode(b); return btoa(s); };
 const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const firstLine = (s) => (s || '').split('\n').map((x) => x.trim()).find(Boolean) || '';
@@ -106,92 +101,12 @@ export function workflowEngine({ call, publish, publishStatus, refresh, GRAPH, T
     return env.PUBLIC_URL.replace(/\/$/, '');
   };
   const stats = statsEngine({ call, publishStatus, freshToken, db, GRAPH, TIKTOK, HttpError });
+  // Who is asking: the Google sign-in, invitations, sessions (users.js).
+  const users = usersEngine({ call, db });
   /** Statistics are extra: a problem there never stops a post. */
   const followStats = (env, stmts) => (stmts.length ? db(env).batch(stmts).catch((e) => console.log(JSON.stringify({ event: 'stats_track_failed', error: String(e.message || e) }))) : undefined);
-
-  // ---------- who is asking ----------
-  async function requireUser(request, env) {
-    const m = /^Bearer\s+([0-9a-f]{64})$/.exec(request.headers.get('Authorization') || '');
-    if (!m) throw new HttpError(401, 'Nicht beim Server angemeldet');
-    const row = await db(env).prepare('SELECT user_id FROM sessions WHERE key_hash = ?').bind(await sha256(m[1])).first();
-    if (!row) throw new HttpError(401, 'Die Sitzung beim Server ist abgelaufen – lade die Seite neu');
-    return row.user_id;
-  }
-
-  /** The platform confirms whose sign-in this is; the answer names the user. */
-  async function verifyIdentity({ platform, access_token, account_id }) {
-    if (!access_token) throw new Error('access_token ist erforderlich');
-    const t = encodeURIComponent(access_token);
-    if (platform === 'instagram') {
-      if (!account_id) throw new Error('account_id ist erforderlich');
-      const me = await call(`${GRAPH}/${encodeURIComponent(account_id)}?fields=id&access_token=${t}`);
-      if (String(me.id) !== String(account_id)) throw new Error('Diese Anmeldung gehört nicht zu diesem Instagram-Konto');
-      return `instagram:${me.id}`;
-    }
-    if (platform === 'facebook') {
-      const me = await call(`${GRAPH}/me?fields=id&access_token=${t}`);
-      return `facebook:${me.id}`;
-    }
-    if (platform === 'tiktok') {
-      const me = await call(`${TIKTOK}/user/info/?fields=open_id`, { headers: { Authorization: `Bearer ${access_token}` } });
-      const id = me.data?.user?.open_id;
-      if (!id) throw new Error('TikTok hat das Konto nicht bestätigt');
-      return `tiktok:${id}`;
-    }
-    if (platform === 'youtube') {
-      const me = await call('https://www.googleapis.com/youtube/v3/channels?part=id&mine=true', { headers: { Authorization: `Bearer ${access_token}` } });
-      const id = me.items?.[0]?.id;
-      if (!id) throw new Error('Dieses Google-Konto hat keinen YouTube-Kanal');
-      return `youtube:${id}`;
-    }
-    throw new Error(`Anmelden mit ${platform} wird nicht unterstützt`);
-  }
-
-  async function createSession(body, env) {
-    const D = db(env);
-    const identity = await verifyIdentity(body || {});
-    let userId = (await D.prepare('SELECT user_id FROM identities WHERE key = ?').bind(identity).first())?.user_id;
-    if (!userId) {
-      const fresh = newId();
-      await D.batch([
-        D.prepare('INSERT INTO users (id, created_at) VALUES (?, ?)').bind(fresh, now()),
-        D.prepare('INSERT OR IGNORE INTO identities (key, user_id, created_at) VALUES (?, ?, ?)').bind(identity, fresh, now()),
-      ]);
-      // Two devices at the same moment: the first one wins.
-      userId = (await D.prepare('SELECT user_id FROM identities WHERE key = ?').bind(identity).first()).user_id;
-    }
-    return { key: await newSession(env, userId, 'web') };
-  }
-
-  async function newSession(env, userId, label) {
-    const key = hex(crypto.getRandomValues(new Uint8Array(32)));
-    await db(env).prepare('INSERT INTO sessions (key_hash, user_id, created_at, label) VALUES (?, ?, ?, ?)').bind(await sha256(key), userId, now(), label).run();
-    return key;
-  }
-
-  /** One-time code for a link that signs a browser in (15 minutes). */
-  async function newLinkCode(env, userId) {
-    const code = hex(crypto.getRandomValues(new Uint8Array(24)));
-    await db(env).prepare('INSERT INTO link_codes (code_hash, user_id, expires_at) VALUES (?, ?, ?)').bind(await sha256(code), userId, now() + 15 * 60_000).run();
-    return code;
-  }
-
-  async function useLinkCode(body, env) {
-    const D = db(env);
-    const code = String(body?.code || '');
-    if (!/^[0-9a-f]{48}$/.test(code)) throw new HttpError(400, 'Dieser Link ist ungültig.');
-    const hash = await sha256(code);
-    const row = await D.prepare('SELECT user_id, expires_at FROM link_codes WHERE code_hash = ?').bind(hash).first();
-    await D.prepare('DELETE FROM link_codes WHERE code_hash = ? OR expires_at < ?').bind(hash, now()).run();
-    if (!row || row.expires_at < now()) throw new HttpError(400, 'Dieser Link ist abgelaufen – teile das Video noch einmal oder verbinde Instagram auf diesem Gerät.');
-    return { key: await newSession(env, row.user_id, 'web') };
-  }
-
-  async function shortcutKey(userId, env) {
-    // One Shortcut key at a time: a new one ends the old one.
-    await db(env).prepare("DELETE FROM sessions WHERE user_id = ? AND label = 'shortcut'").bind(userId).run();
-    return { key: await newSession(env, userId, 'shortcut') };
-  }
+  /** People the owner blocked: their workflows and posts pause. */
+  const ACTIVE_USER = (col) => `NOT EXISTS (SELECT 1 FROM users bu WHERE bu.id = ${col} AND bu.disabled_at IS NOT NULL)`;
 
   // ---------- the site hands over workflows and accounts ----------
   async function sync(userId, body, env) {
@@ -261,7 +176,8 @@ export function workflowEngine({ call, publish, publishStatus, refresh, GRAPH, T
     const type = (request.headers.get('Content-Type') || '').split(';')[0].trim();
     const mediaType = /^video\//.test(type) ? type : 'video/mp4';
     const id = newId();
-    const key = `inbox/${id}-${name}`;
+    // Each person's files sit under their own id; a post may only use its owner's files.
+    const key = `inbox/${userId}/${id}-${name}`;
     // R2 needs to know the length up front; without it, read the body first (Workers allow 100 MB per request).
     const length = Number(request.headers.get('Content-Length'));
     const body = length > 0 ? request.body : await request.arrayBuffer();
@@ -269,8 +185,8 @@ export function workflowEngine({ call, publish, publishStatus, refresh, GRAPH, T
     const size = put?.size ?? (length > 0 ? length : body.byteLength);
     if (!size) { await env.MEDIA.delete(key).catch(() => {}); throw new HttpError(400, 'Es ist kein Video angekommen – teile direkt die Videodatei.'); }
     await db(env).prepare('INSERT INTO inbox (id, user_id, r2_key, name, type, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(id, userId, key, name, mediaType, size, now()).run();
-    const code = await newLinkCode(env, userId);
-    return { id, open_url: `${env.SITE_URL.replace(/\/?$/, '/')}#/create?inbox=${id}&link=${code}` };
+    // The link only names the video: whoever opens it signs in with Google (once per browser).
+    return { id, open_url: `${env.SITE_URL.replace(/\/?$/, '/')}#/create?inbox=${id}` };
   }
 
   async function listInbox(userId, env) {
@@ -527,7 +443,7 @@ export function workflowEngine({ call, publish, publishStatus, refresh, GRAPH, T
     const due = (await D.prepare(`SELECT j.*, a.platform AS acc_platform, a.remote_id AS acc_remote_id, a.access_token, a.refresh_token, a.expires_at, i.title AS item_title
       FROM jobs j LEFT JOIN accounts a ON a.user_id = j.user_id AND a.id = j.account_id LEFT JOIN items i ON i.id = j.item_id
       WHERE j.status IN ('scheduled', 'processing') AND j.scheduled_at <= ? AND (j.lease_until IS NULL OR j.lease_until < ?)
-      ${userId ? 'AND j.user_id = ?' : ''} ORDER BY j.scheduled_at LIMIT ?`)
+      AND ${ACTIVE_USER('j.user_id')} ${userId ? 'AND j.user_id = ?' : ''} ORDER BY j.scheduled_at LIMIT ?`)
       .bind(...(userId ? [t, t, userId, MAX_JOBS_PER_RUN] : [t, t, MAX_JOBS_PER_RUN])).all()).results;
     let done = 0;
     for (const job of due) {
@@ -567,7 +483,9 @@ export function workflowEngine({ call, publish, publishStatus, refresh, GRAPH, T
       const thumb = typeof src.thumbnail_url === 'string' && src.thumbnail_url.length < 40_000 && /^data:image\/jpeg;base64,[\w+/=]+$/.test(src.thumbnail_url) ? src.thumbnail_url : null;
       item = { kind: 'upload', media: itemId, r2: row.r2_key, copied: t, account: null, permalink: null, thumb };
     } else if (src.type === 'upload') {
-      if (!/^(sched|tmp|inbox)\/[\w.-]+$/.test(src.key || '') || !await env.MEDIA.head(src.key)) throw new Error('Das hochgeladene Video wurde nicht gefunden – lade es noch einmal hoch.');
+      // Only a file this person uploaded (PUT /media puts it under their id).
+      const own = /^(?:sched|tmp|inbox)\/([\w-]{1,64})\/[\w.-]+$/.exec(String(src.key || ''));
+      if (!own || own[1] !== userId || !await env.MEDIA.head(src.key)) throw new Error('Das hochgeladene Video wurde nicht gefunden – lade es noch einmal hoch.');
       // A small JPEG frame from the site, for the content list.
       const thumb = typeof src.thumbnail_url === 'string' && src.thumbnail_url.length < 40_000 && /^data:image\/jpeg;base64,[\w+/=]+$/.test(src.thumbnail_url) ? src.thumbnail_url : null;
       item = { kind: 'upload', media: itemId, r2: src.key, copied: t, account: null, permalink: null, thumb };
@@ -650,13 +568,14 @@ export function workflowEngine({ call, publish, publishStatus, refresh, GRAPH, T
     const p = url.pathname;
     const m = request.method;
     if (!p.startsWith('/api/')) return undefined;
-    if (m === 'POST' && p === '/api/session') return createSession(await request.json(), env);
-    if (m === 'POST' && p === '/api/link') return useLinkCode(await request.json(), env);
-    const userId = await requireUser(request, env);
-    if (m === 'POST' && p === '/api/inbox') return addToInbox(userId, request, url, env);
+    const u = await users.handle(request, env, url);
+    if (u !== undefined) return u;
+    // The iPhone Shortcut's key may send videos in – nothing else.
+    if (m === 'POST' && p === '/api/inbox') return addToInbox(await users.requireUser(request, env, { shortcut: true }), request, url, env);
+    const userId = await users.requireUser(request, env);
     if (m === 'GET' && p === '/api/inbox') return listInbox(userId, env);
     if (m === 'GET' && p === '/api/state') return state(userId, env);
-    if (m === 'POST' && p === '/api/shortcut-key') return shortcutKey(userId, env);
+    if (m === 'POST' && p === '/api/shortcut-key') return users.shortcutKey(userId, env);
     if (m === 'PUT' && p === '/api/sync') return sync(userId, await request.json(), env);
     if (m === 'GET' && p === '/api/posts') return listPosts(userId, env);
     if (m === 'POST' && p === '/api/tick') return { processed: await processDue(env, userId) };
@@ -675,7 +594,7 @@ export function workflowEngine({ call, publish, publishStatus, refresh, GRAPH, T
 
   /** Cron: check the sources that waited longest, then publish what is due. */
   async function scheduled(env) {
-    const flows = (await db(env).prepare('SELECT * FROM workflows WHERE active = 1 ORDER BY COALESCE(last_checked, 0) LIMIT ?').bind(MAX_WORKFLOWS_PER_RUN).all()).results;
+    const flows = (await db(env).prepare(`SELECT * FROM workflows WHERE active = 1 AND ${ACTIVE_USER('workflows.user_id')} ORDER BY COALESCE(last_checked, 0) LIMIT ?`).bind(MAX_WORKFLOWS_PER_RUN).all()).results;
     let found = 0;
     for (const w of flows) found += await pollWorkflow(env, w);
     const jobs = await processDue(env);
@@ -683,5 +602,5 @@ export function workflowEngine({ call, publish, publishStatus, refresh, GRAPH, T
     return { workflows: flows.length, found, jobs };
   }
 
-  return { handle, scheduled, statsCron: stats.cron, requireUser };
+  return { handle, scheduled, statsCron: stats.cron, requireUser: users.requireUser };
 }

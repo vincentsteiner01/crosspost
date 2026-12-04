@@ -14,9 +14,12 @@
 //   Snapchat   – Login Kit, client-side PKCE
 // Codes from Facebook, Instagram and TikTok are exchanged on our server, the
 // only place that may know the app secrets.
+// Crosspost's own sign-in also uses Google (OpenID Connect, scope "openid email
+// profile", code flow with PKCE): the server swaps the code and names the person.
 import { clientIdFor, integrations, type OAuthPlatform } from './config';
 import { absoluteUrl } from './paths';
-import type { AccountAuth } from './store';
+import { legacyKey, sessionKey, type Me } from './session';
+import { currentUser, type AccountAuth } from './store';
 
 interface Provider {
   authorize: string;
@@ -79,7 +82,8 @@ const PROVIDERS: Record<OAuthPlatform, Provider> = {
 const PENDING = 'crosspost:oauth';
 export const redirectUri = () => absoluteUrl('oauth/callback/');
 
-interface Pending { platform: OAuthPlatform; state: string; verifier?: string; signIn: boolean; startedAt: number }
+/** platform "login": the sign-in to Crosspost itself; invite: the code of an invitation link. */
+interface Pending { platform: OAuthPlatform | 'login'; state: string; verifier?: string; signIn: boolean; startedAt: number; invite?: string }
 
 const b64url = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const randomString = (n = 32) => b64url(crypto.getRandomValues(new Uint8Array(n)));
@@ -127,12 +131,37 @@ export async function startOAuth(platform: OAuthPlatform, opts: { signIn?: boole
   location.assign(`${p.authorize}?${q}`);
 }
 
-export interface OAuthResult { platform: OAuthPlatform; handle: string; auth: AccountAuth; signIn: boolean; email?: string }
+/** Sign in to Crosspost with Google; with an invitation the person gets their own area. */
+export async function startGoogleLogin(invite?: string) {
+  const c = integrations();
+  if (!c.youtube || !c.serverUrl) throw new Error('Die Anmeldung ist auf dieser Seite noch nicht eingerichtet.');
+  const pending: Pending = { platform: 'login', state: randomString(), verifier: randomString(48), signIn: true, startedAt: Date.now() };
+  if (invite && /^[0-9a-f]{48}$/.test(invite)) pending.invite = invite;
+  const q = new URLSearchParams({
+    client_id: c.youtube,
+    redirect_uri: redirectUri(),
+    response_type: 'code',
+    scope: 'openid email profile',
+    state: pending.state,
+    prompt: 'select_account',
+    code_challenge: await challengeFor(pending.verifier!),
+    code_challenge_method: 'S256',
+  });
+  sessionStorage.setItem(PENDING, JSON.stringify(pending));
+  location.assign(`https://accounts.google.com/o/oauth2/v2/auth?${q}`);
+}
 
-async function serverCall<T>(path: string, body: unknown): Promise<T> {
+export interface OAuthResult { platform: OAuthPlatform; handle: string; auth: AccountAuth; signIn: boolean; email?: string }
+/** same: this browser's earlier area belonged to this person (it stays theirs). */
+export interface LoginResult { login: true; key: string; user: Me; same: boolean }
+
+/** A call to our server, with the Crosspost session when there is one. */
+async function serverCall<T>(path: string, body: unknown, key = sessionKey()): Promise<T> {
   const server = integrations().serverUrl;
   if (!server) throw new Error('Der Server für die Anmeldung ist noch nicht eingerichtet (Einstellungen → Integrationen).');
-  const res = await fetch(server + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (key) headers.Authorization = `Bearer ${key}`;
+  const res = await fetch(server + path, { method: 'POST', headers, body: JSON.stringify(body) });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `Der Server antwortete mit ${res.status}`);
   return data as T;
@@ -161,7 +190,7 @@ async function snapchatToken(code: string, verifier: string): Promise<ExchangeRe
 }
 
 /** Finish the sign-in on the callback page: check the state and turn the answer into tokens. */
-export async function finishOAuth(): Promise<OAuthResult> {
+export async function finishOAuth(): Promise<OAuthResult | LoginResult> {
   const pending = JSON.parse(sessionStorage.getItem(PENDING) || 'null') as Pending | null;
   sessionStorage.removeItem(PENDING);
   const params = new URLSearchParams(location.search);
@@ -175,6 +204,15 @@ export async function finishOAuth(): Promise<OAuthResult> {
 
   const { platform } = pending;
   const now = Date.now();
+
+  if (platform === 'login') {
+    const code = get('code');
+    if (!code) throw new Error('Google hat keinen Anmelde-Code zurückgegeben.');
+    // With an invitation someone new signs in – never with the area this browser had before.
+    const before = pending.invite ? null : legacyKey(currentUser()?.email);
+    const r = await serverCall<{ key: string; user: Me; same: boolean }>('/api/login', { code, code_verifier: pending.verifier, redirect_uri: redirectUri(), invite: pending.invite }, before);
+    return { login: true, key: r.key, user: r.user, same: !!r.same };
+  }
 
   if (platform === 'youtube' && get('code')) {
     const reply = await serverCall<ExchangeReply>('/oauth/exchange', { platform, code: get('code'), redirect_uri: redirectUri() });

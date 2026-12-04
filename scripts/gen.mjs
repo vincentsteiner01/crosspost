@@ -43,10 +43,11 @@ write(
     title: `Datenschutzerklärung – ${BRAND}`,
     script: '/src/pages/plain.ts',
     body: textPage('Datenschutzerklärung', [
-      'Dein Profil, deine Posts und deine Workflows werden in deinem eigenen Browser gespeichert (Local Storage). Videos, die du aus diesem Browser postest, werden ebenfalls dort aufbewahrt, damit du einen Post noch einmal ansehen kannst; du kannst sie unter „Einstellungen“ entfernen.',
+      '<strong>Anmeldung:</strong> Du meldest dich mit deinem Google-Konto an. Crosspost erhält dabei von Google nur eine Kennung deines Google-Kontos, deine E-Mail-Adresse und deinen Namen und speichert sie auf unserem Server, zusammen mit dem Zeitpunkt deiner letzten Anmeldung und wer dich eingeladen hat. Die Person, die Crosspost betreibt, sieht deinen Namen, deine E-Mail-Adresse und wie viele Konten und Posts du hast – nie deine verbundenen Konten, Videos oder Texte.',
+      'Jede Person hat ihren eigenen Bereich: verbundene Konten, Workflows, Posts, Videos und Statistiken sind nur für dich sichtbar und nutzbar. Deine Posts und Workflows werden außerdem in deinem eigenen Browser gespeichert (Local Storage). Videos, die du aus diesem Browser postest, werden ebenfalls dort aufbewahrt, damit du einen Post noch einmal ansehen kannst; du kannst sie unter „Einstellungen“ entfernen.',
       'Wenn du Facebook, Instagram, TikTok, YouTube oder Snapchat verbindest, meldest du dich auf der jeweiligen Plattform an und erlaubst dieser App, für dich zu veröffentlichen. Der Zugang, den sie dabei erhält, wird in deinem Browser gespeichert. Für Workflows und geplante Posts wird er außerdem verschlüsselt auf unserem Server gespeichert, damit Posts auch veröffentlicht werden können, während die App geschlossen ist; wenn du ein Konto trennst, wird er auch dort entfernt.',
       'Videos, die du über den Server planst oder veröffentlichst, werden dort nur so lange aufbewahrt, bis jede Plattform sie abgerufen hat (bei geplanten Posts höchstens 60 Tage), und danach gelöscht. YouTube-Uploads, die sofort erfolgen, gehen direkt von deinem Browser zu YouTube.',
-      '<strong>Deine Daten löschen:</strong> Trenne ein Konto unter „Verbundene Konten“ oder lösche alles unter „Einstellungen → Deine Daten“. Du kannst die App außerdem in den Einstellungen der jeweiligen Plattform entfernen (zum Beispiel Facebook → Einstellungen → Apps und Websites). Fragen: Schreib an die Adresse, die im Impressum dieser Website angegeben ist.',
+      '<strong>Deine Daten löschen:</strong> Trenne ein Konto unter „Verbundene Konten“, lösche Posts und Workflows unter „Einstellungen → Deine Daten“, oder lösche unter „Einstellungen → Anmeldung → Konto löschen“ alles, was Crosspost für dich speichert. Beim Abmelden entfernt dein Browser die Zugänge zu den Plattformen. Du kannst die App außerdem in den Einstellungen der jeweiligen Plattform entfernen (zum Beispiel Facebook → Einstellungen → Apps und Websites). Fragen: Schreib an die Adresse, die im Impressum dieser Website angegeben ist.',
     ]),
   }),
 );
@@ -66,20 +67,20 @@ write(
 write(
   'oauth/callback/index.html',
   page({
-    title: `Verbinden – ${BRAND}`,
+    title: `Anmeldung – ${BRAND}`,
     script: '/src/pages/callback.ts',
     bodyClass: 'auth-page',
-    body: `<main class="text-page"><h1 id="oauth-status">Konto wird verbunden…</h1><p id="oauth-detail">Einen Moment bitte.</p><a id="oauth-back" class="pink-link" href="/dashboard/#/accounts" hidden>Zurück</a></main>`,
+    body: `<main class="text-page"><h1 id="oauth-status">Einen Moment…</h1><p id="oauth-detail">Die Anmeldung wird abgeschlossen.</p><a id="oauth-back" class="pink-link" href="/dashboard/#/accounts" hidden>Zurück</a></main>`,
   }),
 );
 
-// The app itself – there is no sign-in.
+// The app itself; it shows the sign-in with Google until someone is signed in.
 write(
   'dashboard/index.html',
   page({ title: `Übersicht – ${BRAND}`, script: '/src/pages/app.ts', bodyClass: 'app-page', body: `<div id="app"></div>` }),
 );
 
-// No sign-in: the start page and the old sign-in addresses lead straight into the app.
+// The start page and the old sign-in addresses lead into the app (which has the sign-in).
 const redirect = (to) => `<!doctype html>
 <html lang="de">
 <head>

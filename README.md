@@ -5,7 +5,7 @@ Die App besteht aus zwei Teilen:
 | Teil | Wo er läuft | Wofür |
 |---|---|---|
 | **Website** (dieser Ordner) | GitHub Pages (kostenlos) | Alles, was du siehst und bedienst |
-| **Server** (`server/`) | Cloudflare Workers (kostenloser Tarif reicht zum Start) | Hält die geheimen App-Schlüssel, tauscht Anmelde-Codes, lädt Videos zu Facebook, Instagram und TikTok |
+| **Server** (`server/`) | Cloudflare Workers (kostenloser Tarif reicht zum Start) | Hält die geheimen App-Schlüssel, meldet Personen mit Google an, tauscht Anmelde-Codes, lädt Videos zu Facebook, Instagram und TikTok |
 
 Warum ein Server? Facebook, Instagram und TikTok geben ein „App Secret“ aus. Das darf **nie** auf einer öffentlichen Website liegen. YouTube und Snapchat funktionieren auch ohne Server.
 
@@ -68,11 +68,20 @@ Workflows mit einer **Instagram-Quelle** laufen auf dem Server (`server/workflow
 - Jedes neue Video wird einmal nach R2 kopiert und dann an jedes Ziel geschickt: YouTube (Upload), TikTok und Instagram (holen es von `PUBLIC_URL/media/…`), Facebook-Seite.
 - „Run now“ nimmt das neueste noch nicht verarbeitete Video, auch ein älteres – gut zum Testen.
 - Die Seite übergibt Workflow und die nötigen Anmeldungen (`PUT /api/sync`); der Server speichert sie mit `TOKEN_KEY` verschlüsselt und erneuert abgelaufene Zugänge selbst.
-- Anmeldung am Server: Ein verbundenes Konto (Instagram, YouTube, TikTok oder Facebook) beweist, wer man ist. Uploads (`PUT /media`) gehen nur noch mit dieser Sitzung.
+- Anmeldung: siehe „Anmeldung und Einladungen“. Alles außer `GET /media/…` braucht eine Crosspost-Sitzung.
+
+### Anmeldung und Einladungen (mehrere Personen)
+Crosspost lässt sich weitergeben, ohne dass sich Konten oder Uploads vermischen (`server/users.js`, Migration `0005_login.sql`):
+- **Anmelden mit Google** (OpenID Connect, Scope `openid email profile`, Code-Flow mit PKCE über denselben OAuth-Client wie YouTube). Der Server tauscht den Code (`POST /api/login`) und prüft das ID-Token (Aussteller, Client-ID, Ablauf, bestätigte E-Mail). Diese Bereiche sind nicht „sensibel“ – Google zeigt dafür keine Warnung.
+- **Nur mit Einladung:** Der Besitzer erstellt unter *Einstellungen → Personen & Einladungen* Links (`#/join?invite=…`, 14 Tage gültig, einmal nutzbar; gespeichert wird nur der SHA-256). Ohne Einladung kommt nur rein, wer schon ein Konto hat.
+- **Getrennte Bereiche:** Jede Person hat eigene verbundene Konten, Workflows, Posts, Statistiken und Eingang. Hochgeladene Dateien liegen unter `sched|tmp|inbox/<Personen-ID>/…`; ein geplanter Post nimmt nur Dateien seiner Person. Zwei Personen können sogar dasselbe Instagram-Konto verbinden, ohne sich zu stören.
+- **Besitzer:** Wer Crosspost schon vor der Anmeldung genutzt hat, ist Besitzer. Sein bisheriger Bereich wird beim ersten Google-Login in einem Browser übernommen, der eine Sitzung von vor der Umstellung hat (Migration 0005 markiert sie als `legacy`; z. B. der Mac, auf dem Crosspost bisher lief) – danach gehört er fest zu diesem Google-Konto. Besitzerrechte gibt es erst nach dieser Google-Anmeldung. Der Besitzer sieht Namen und Zahlen aller Personen (nie ihre Konten oder Videos), kann sperren/entsperren und Einladungen zurückziehen. Gesperrte Personen werden überall abgemeldet; ihre Workflows, Posts und Statistiken pausieren.
+- **Konto löschen:** Eingeladene können ihr Crosspost-Konto selbst löschen – alle Zeilen in D1 und ihre Dateien in R2 verschwinden.
+- **Testbetrieb der Plattformen:** Solange die Apps nicht geprüft sind, muss der Besitzer jede Person zusätzlich bei Meta (App-Rolle Tester) und bei TikTok (Sandbox → Zielnutzer) eintragen. YouTube zeigt „App nicht überprüft“ (Google begrenzt nicht geprüfte Apps mit sensiblen Bereichen auf 100 Personen).
 
 ### Mehrere Geräte und Teilen vom iPhone
 - Verbundene Konten und Workflows liegen auf dem Server; jedes Gerät holt sie sich (`GET /api/state`) und schickt nur, was es hat (`PUT /api/sync` ergänzt und ändert, entfernt nur ausdrücklich Entferntes).
-- **Eingang:** Ein iPhone-Kurzbefehl („An Crosspost senden“, Einrichtung unter Einstellungen) schickt das geteilte Video an `POST /api/inbox` und öffnet Crosspost mit dem Video in einem neuen Post. Der Link enthält einen Einmal-Code (15 Minuten), der den Browser anmeldet. Dateien liegen unter `inbox/` (Lebenszyklus 30 Tage):
+- **Eingang:** Ein iPhone-Kurzbefehl („An Crosspost senden“, Einrichtung unter Einstellungen) schickt das geteilte Video an `POST /api/inbox` und öffnet Crosspost mit dem Video in einem neuen Post (ist der Browser noch nicht angemeldet, zuerst die Google-Anmeldung). Der Schlüssel des Kurzbefehls darf nur Videos in den Eingang schicken, sonst nichts. Dateien liegen unter `inbox/<Personen-ID>/` (Lebenszyklus 30 Tage):
   ```
   npx wrangler r2 bucket lifecycle add crosspost-media inbox-after-30-days inbox/ --expire-days 30
   ```
@@ -161,7 +170,7 @@ Instagram läuft über **eine** Meta-App, dieselbe wie Facebook. Ein eigenes „
 ## 4. App-IDs eintragen
 
 Zwei Möglichkeiten:
-- **In der App:** *Settings → Integrations* – Server-Adresse und die öffentlichen IDs (App-ID, Client Key, Client ID) eintragen. Gilt für diesen Browser.
+- **In der App (nur Besitzer):** *Einstellungen → Integrationen* – Server-Adresse und die öffentlichen IDs (App-ID, Client Key, Client ID) eintragen. Gilt für diesen Browser.
 - **Fest in der Website:** im GitHub-Repository *Settings → Secrets and variables → Actions → Variables* anlegen:
   `VITE_SERVER_URL`, `VITE_FACEBOOK_APP_ID`, `VITE_META_CONFIG_ID`, `VITE_TIKTOK_CLIENT_KEY`, `VITE_GOOGLE_CLIENT_ID`, `VITE_SNAPCHAT_CLIENT_ID`.
   Danach im Tab „Actions“ den Workflow erneut starten.
@@ -172,7 +181,7 @@ Die **Secrets** (App Secret, Client Secret) gehören nur in den Server – nie i
 
 - Verbundene Konten mit dem Hinweis **Live** posten wirklich, **Demo**-Konten werden nur simuliert.
 - Geplante Beiträge werden veröffentlicht, solange die App in einem Browser-Tab offen ist. Ausnahme YouTube: Dort wird das Video sofort hochgeladen und YouTube veröffentlicht es selbst zur geplanten Zeit. Für Veröffentlichen „im Hintergrund“ müsste der Server die Planung übernehmen (nächster Ausbauschritt).
-- Die Zugangs-Tokens liegen im Browser (lokaler Speicher). Für mehrere Nutzer oder ein Team sollten sie auf dem Server liegen (ebenfalls ein Ausbauschritt).
+- Jede Person meldet sich mit Google an und sieht nur ihre eigenen Konten, Workflows und Videos. Die Plattform-Anmeldungen liegen verschlüsselt auf dem Server; beim Abmelden löscht der Browser seine Kopie.
 - Cloudflare Workers nehmen im kostenlosen Tarif Uploads bis 100 MB an.
 
 ## Selbst bauen

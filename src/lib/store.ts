@@ -1,5 +1,7 @@
-// Everything the app remembers lives in this browser's local storage.
+// Everything the app remembers lives in this browser's local storage, one profile
+// per person signed in here (named after their Crosspost id, see session.ts).
 import { RETIRED_PLATFORMS, type PlatformId } from './platforms';
+import { profileKey, session } from './session';
 
 export interface User { name: string; email: string; passwordHash?: string; method: string; timezone: string; createdAt: number }
 /** Sign-in result from the platform; absent for demo connections. */
@@ -236,16 +238,65 @@ export const allPosts = () => [...remote, ...posts()].sort((a, b) => b.createdAt
 
 export const commit = save;
 
+const hasData = (email: string) => !!(db.accounts[email]?.length || db.posts[email]?.length || db.workflows[email]?.length);
+
 /**
- * There is no sign-in: this browser has one profile. From the former sign-in,
- * the first profile with connected accounts or posts is used, so nothing is lost.
+ * Open the profile of the person who just signed in. adoptFrom: the profile this browser
+ * used before the Google sign-in – it was theirs, so its posts and accounts move over.
  */
-function ensureProfile() {
-  if (db.session && findUser(db.session)) return;
-  const has = (u: User) => !!(db.accounts[u.email.toLowerCase()]?.length || db.posts[u.email.toLowerCase()]?.length || db.workflows[u.email.toLowerCase()]?.length);
-  const u = db.users.find(has) ?? db.users[0] ?? createUser({ name: '', email: LOCAL_EMAIL, method: 'local' });
-  db.session = u.email.toLowerCase();
+export function openProfile(email: string, name: string | null, adoptFrom?: string | null) {
+  const to = email.toLowerCase();
+  const u = findUser(to) ?? createUser({ name: name ?? '', email: to, method: 'google' });
+  const from = adoptFrom?.toLowerCase();
+  const old = from && from !== to ? findUser(from) : undefined;
+  if (old && !hasData(to)) {
+    db.accounts[to] = db.accounts[from!] ?? [];
+    db.workflows[to] = db.workflows[from!] ?? [];
+    db.posts[to] = db.posts[from!] ?? [];
+    if (db.removed?.[from!]) db.removed[to] = db.removed[from!]!;
+    for (const part of [db.accounts, db.workflows, db.posts, db.removed ?? {}]) delete part[from!];
+    db.users = db.users.filter((x) => x !== old);
+    // The name chosen here before stays.
+    u.name = old.name || u.name;
+    u.timezone = old.timezone || u.timezone;
+  }
+  if (!u.name && name) u.name = name;
+  db.session = to;
   save();
+}
+
+/**
+ * The session ended. Signed out on purpose (forget): this browser forgets the person's sign-ins
+ * to the platforms – the server keeps them, posts with video run there.
+ */
+export function closeProfile(forget: boolean) {
+  if (!db.session) return;
+  if (forget) for (const a of accounts()) delete a.auth;
+  db.session = null;
+  save();
+}
+
+/** The account was deleted: nothing of this person stays in this browser either. */
+export function wipeProfile(email: string) {
+  const who = email.toLowerCase();
+  for (const part of [db.accounts, db.workflows, db.posts, db.removed ?? {}]) delete part[who];
+  db.users = db.users.filter((u) => u.email.toLowerCase() !== who);
+  if (db.session === who) db.session = null;
+  save();
+}
+
+/** The profile of whoever is signed in; before the Google sign-in, the one this browser used. */
+function ensureProfile() {
+  const signed = session();
+  if (signed) {
+    const email = profileKey(signed.user);
+    if (db.session !== email || !findUser(email)) openProfile(email, signed.user.name);
+    return;
+  }
+  if (db.session && findUser(db.session)) return;
+  // From the time before sign-ins: the first profile with accounts or posts (its data becomes the Google account's).
+  const u = db.users.find((x) => hasData(x.email.toLowerCase())) ?? db.users[0];
+  db.session = u ? u.email.toLowerCase() : null;
 }
 export const LOCAL_EMAIL = 'me@crosspost.local';
 ensureProfile();
